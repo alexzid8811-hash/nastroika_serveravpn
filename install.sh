@@ -43,7 +43,7 @@ for file in install.py HAPP_ROUTING.json; do
 done
 
 if ! sha256sum --check --quiet <<'CHECKSUMS'
-054d34bc435605c789a1aef3d18415c43303c6673d7ce31cb7e278b6cc8a294b  install.py
+9ec0d40ca78c382110c52cacd06fcce31bd6d71e0e14e4279f1d7e626ca65482  install.py
 b92c4c505943b03b287d1db565dad72e91e39f37f9d6b57bb05df11c6363fcf1  HAPP_ROUTING.json
 CHECKSUMS
 then

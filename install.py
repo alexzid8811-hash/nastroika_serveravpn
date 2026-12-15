@@ -119,10 +119,13 @@ def public_addresses():
 
 
 def read_options():
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--ip", help="публичный IPv4 VPS, по умолчанию определяется автоматически")
-    parser.add_argument("--domain", type=dns_name, default=argparse.SUPPRESS,
-                        help="имя домена, указывающее на VPS, например из No-IP")
+    domain = parser.add_mutually_exclusive_group()
+    domain.add_argument("--domain", type=dns_name, default=argparse.SUPPRESS,
+                        help="готовое DNS-имя для VPS, например из No-IP")
+    domain.add_argument("--no-domain", "--skip-domain", action="store_true",
+                        help="использовать IPv4 без вопроса о домене")
     parser.add_argument("--panel-port", type=int, default=40104, help="HTTPS-порт панели (40104)")
     parser.add_argument("--sub-port", type=int, default=2096, help="HTTPS-порт подписки (2096)")
     parser.add_argument("--vless-ports", type=int, nargs=2, default=[14443, 24443],
@@ -132,12 +135,12 @@ def read_options():
     parser.add_argument("--check", action="store_true", help="проверить параметры без установки")
     options = vars(parser.parse_args())
     check_only = options.pop("check")
+    skip_domain = options.pop("no_domain")
     if options["ip"] is None:
         addresses = public_addresses()
         if len(addresses) != 1:
             parser.error("не удалось выбрать единственный публичный IPv4. Укажите адрес VPS через --ip")
         options["ip"] = addresses.pop()
-        print(f"Публичный IPv4 сервера — {options['ip']}.")
     try:
         address = ipaddress.IPv4Address(options["ip"])
     except ipaddress.AddressValueError:
@@ -151,7 +154,7 @@ def read_options():
         parser.error("для панели, подписки и входящих VLESS нужны разные порты")
     if 2096 in ports and options["sub_port"] != 2096:
         parser.error("порт 2096 зарезервирован для первоначального запуска подписки 3X-UI")
-    return options, check_only
+    return options, check_only, skip_domain
 
 
 def read_routing():
@@ -182,6 +185,40 @@ def check_domain(domain, address):
         raise InstallError(f"Для {domain} нужна одна запись A на {address}. Удалите лишние A и AAAA.")
 
 
+def select_domain(options, skip_domain, previous=None):
+    address = options["ip"]
+    print(f"Публичный IPv4 сервера — {address}.")
+    value = options.get("domain")
+    if not value and previous is not None and not skip_domain:
+        value = previous.get("domain")
+    prompt = not value and not skip_domain and previous is None and sys.stdin.isatty()
+    if prompt:
+        print(f"Для установки с доменом создайте запись A на {address} в No-IP "
+              "(https://www.noip.com/) или у своего DNS-провайдера.")
+        print("Введите только имя, например myserver.ddns.net. Чтобы использовать IP, нажмите Enter.")
+    while True:
+        if prompt:
+            try:
+                value = input("Домен (Enter — пропустить): ").strip()
+            except EOFError:
+                raise InstallError("Ввод прерван. Укажите --domain или --no-domain.") from None
+        if not value:
+            print("Панель и подписка будут доступны по IP без домена.")
+            return
+        try:
+            host = dns_name(value)
+            check_domain(host, address)
+        except (argparse.ArgumentTypeError, InstallError) as error:
+            if not prompt:
+                raise InstallError(str(error)) from None
+            print(f"Не удалось подтвердить домен — {error}")
+            print("Проверьте имя и дождитесь обновления DNS. Повторите ввод или нажмите Enter.")
+            continue
+        options["domain"] = host
+        print(f"Домен {host} указывает на {address}.")
+        return
+
+
 def check_free_ports(ports):
     for port in sorted(set(ports)):
         if command("ss", "-H", "-ltn", f"sport = :{port}").stdout.strip():
@@ -208,11 +245,14 @@ def check_reality_host(host):
         raise InstallError(f"Не удалось проверить TLS 1.3 на {host}. Проверьте сеть или --reality-host.") from None
 
 
-def install_panel(options, state):
+def check_new_server():
     if (XUI.exists() or RESULT.exists() or Path("/etc/x-ui/x-ui.db").exists()
             or Path("/etc/default/x-ui").exists()
             or command("systemctl", "cat", "x-ui.service", check=False).returncode == 0):
         raise InstallError("Обнаружена существующая или частично установленная 3X-UI. Нужен свежий VPS.")
+
+
+def install_panel(options, state):
     cert_path, _ = certificate_files(options)
     if cert_path.parent.exists():
         raise InstallError(f"Папка {cert_path.parent} уже используется. Нужен свежий VPS.")
@@ -505,7 +545,7 @@ def remove_install_token(api):
     api(f"/setting/apiTokens/delete/{token['id']}", {"expectedScope": "admin"})
 
 
-def deploy(options, routing):
+def deploy(options, routing, skip_domain=False):
     import fcntl
 
     os.umask(0o077)
@@ -518,19 +558,21 @@ def deploy(options, routing):
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             raise InstallError("Установщик уже запущен.") from None
+        state = json.loads(STATE.read_text(encoding="utf-8")) if STATE.exists() else None
+        needs_install = state is None or (not state["configured"] and not RESULT.exists())
+        if needs_install:
+            check_new_server()
+        select_domain(options, skip_domain, previous=state["setup"] if state else None)
         setup = {**options, "release": VERSION, "routing": hashlib.sha256(routing.encode()).hexdigest()}
-        fresh = not STATE.exists()
-        if not fresh:
-            state = json.loads(STATE.read_text(encoding="utf-8"))
-            if state["setup"] != setup:
-                raise InstallError("Повторите запуск с исходными параметрами и тем же профилем.")
-        else:
+        if state is None:
             state = {"setup": setup, "username": "admin_" + secrets.token_hex(5),
                      "password": secrets.token_hex(24), "panel_path": secrets.token_hex(16),
                      "sub_path": secrets.token_hex(12), "sub_id": secrets.token_hex(12),
                      "uuid": str(uuid.uuid4()), "reality": {}, "configured": False}
+        elif state["setup"] != setup:
+            raise InstallError("Повторите запуск с исходными параметрами и тем же профилем.")
         if not state["configured"]:
-            if fresh or not RESULT.exists():
+            if needs_install:
                 install_panel(options, state)
             token = read_install_result(options, state)
 
@@ -554,22 +596,24 @@ def deploy(options, routing):
 
 
 def main():
-    options, check_only = read_options()
+    options, check_only, skip_domain = read_options()
     routing = read_routing()
-    if "domain" in options:
-        check_domain(options["domain"], options["ip"])
     if check_only:
+        select_domain(options, skip_domain)
         print("Параметры и профиль Happ корректны.")
         return
     if sys.platform != "linux" or os.geteuid() != 0:
         raise InstallError("Запустите установщик от root на Ubuntu VPS.")
     check_host(options["ip"])
-    deploy(options, routing)
+    deploy(options, routing, skip_domain)
 
 
 if __name__ == "__main__":
     try:
         main()
+    except KeyboardInterrupt:
+        print("\nУстановка прервана пользователем.", file=sys.stderr)
+        sys.exit(130)
     except InstallError as error:
         print(error, file=sys.stderr)
         sys.exit(1)
