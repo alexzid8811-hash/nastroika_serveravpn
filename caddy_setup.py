@@ -288,6 +288,7 @@ def install_services(cfg, src, tmp):
     require(unit.is_file(), "Нет systemd unit 3X-UI.")
     config = tmp/"Caddyfile"
     config.write_text(caddyfile(cfg))
+    command(tmp/"caddy", "fmt", "--overwrite", config, log=True)
     command(tmp/"caddy", "validate", "--config", config, log=True)
     dbdir = tmp/"db"
     dbdir.mkdir(mode=0o700)

@@ -80,6 +80,24 @@ class CaddyTests(unittest.TestCase):
                 app.create(db,cfg)
                 app.configure(db,cfg)
                 self.assertFalse(db.execute("SELECT 1 FROM clients").fetchone())
+            # Start once without any clients, exactly as on a new VPS.
+            clean = subprocess.Popen([exe],cwd=tree,env=env)
+            try:
+                for _ in range(60):
+                    self.assertIsNone(clean.poll())
+                    try:
+                        with socket.create_connection((app.LOCAL,app.VPN),timeout=1):
+                            break
+                    except ConnectionRefusedError:
+                        time.sleep(.2)
+                else:
+                    self.fail("Empty VLESS listener not ready")
+                with closing(app.mig.open_snapshot(dbpath)) as db:
+                    self.assertEqual(app.inspect_source(db),{k:v for k,v in cfg.items() if k!="password"})
+            finally:
+                clean.terminate()
+                clean.wait(timeout=12)
+            with closing(app.mig.open_snapshot(dbpath,False)) as db, db:
                 uid, sid = str(uuid.uuid4()), secrets.token_hex(10)
                 key = app.insert(db,"clients",email="example",uuid=uid,sub_id=sid,enable=1,
                                  expiry_time=0,total_gb=0,limit_hwid=0)
@@ -88,12 +106,22 @@ class CaddyTests(unittest.TestCase):
                            up=1,down=2,total=0,expiry_time=0)
                 db.execute("UPDATE hosts SET security='reality'")
                 app.mig.set_setting(db,"subPath","/sub/")
+            # Exercise the very same SQLite WAL transfer as SSH, on disposable data.
+            target = tmp/"target"
+            target.mkdir()
+            app.mig.capture(app.core,target/"x-ui.db",
+                            [os.sys.executable,"-c",app.mig.SNAPSHOT.replace(str(app.DB),str(dbpath))])
+            env["XUI_DB_FOLDER"] = str(target)
+            with closing(app.mig.open_snapshot(target/"x-ui.db",False)) as db, db:
                 cfg = app.inspect_source(db,"new.example.org")
                 self.assertEqual(cfg["aliases"],["/sub/"])
                 app.configure(db,cfg)
                 self.assertEqual(app.inspect_source(db),cfg)
                 self.assertEqual(tuple(db.execute("SELECT uuid,sub_id FROM clients").fetchone()),(uid,sid))
                 self.assertEqual(tuple(db.execute("SELECT up,down FROM client_traffics").fetchone()),(1,2))
+            with closing(app.mig.open_snapshot(dbpath)) as db:
+                self.assertEqual(app.mig.get_settings(db)["subPath"],"/sub/")
+                self.assertEqual(db.execute("SELECT security FROM hosts").fetchone()[0],"reality")
             conf = tmp/"Caddyfile"
             conf.write_text(app.caddyfile(cfg))
             subprocess.run([tmp/"caddy","validate","--config",conf],check=True)
