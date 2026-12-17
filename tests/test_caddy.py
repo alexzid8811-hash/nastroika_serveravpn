@@ -117,6 +117,7 @@ class CaddyTests(unittest.TestCase):
             finally:
                 server.terminate()
                 server.wait(timeout=15)
+            self.route_checks(tmp,tree)
 
     def https_checks(self, tmp, tree, cfg, uid, sid, password):
         domain = cfg["domain"]
@@ -157,4 +158,68 @@ class CaddyTests(unittest.TestCase):
         finally:
             proxy.terminate()
             proxy.wait(timeout=12)
+
+    def route_checks(self, tmp, tree):
+        """Two local HTTP responders stand in for outbound direct/proxy. No destination is contacted."""
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+        from threading import Thread
+        from contextlib import ExitStack
+        import hashlib
+        p = app.profile(self.cfg["routing"])
+        geo = tmp/"geo"
+        geo.mkdir()
+        for filename, digest in [
+            ("geoip.dat","51f2d65dc6427334235b09e1477963c087241d25f0c16bbf9da744d1f4b51013"),
+            ("geosite.dat","af10196111a0de56d070f39cc5eab6f8ae724f827ef4da226d74d4115cb930cc")]:
+            url = "https://github.com/Loyalsoldier/v2ray-rules-dat/releases/download/202612162203/"+filename
+            app.command("curl","-qfsSL","--retry","3","--max-time","90",url,"-o",geo/filename)
+            self.assertEqual(hashlib.sha256((geo/filename).read_bytes()).hexdigest(),digest)
+        class Route(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+            def do_GET(self):
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(self.server.tag.encode())
+        with ExitStack() as stack:
+            outputs = []
+            for name in ("proxy","direct"):
+                sink = stack.enter_context(HTTPServer((app.LOCAL,0),Route))
+                sink.tag = name
+                Thread(target=sink.serve_forever,daemon=True).start()
+                stack.callback(sink.shutdown)
+                outputs.append(dict(tag=name, protocol="freedom",
+                                    settings={"redirect":f"127.0.0.1:{sink.server_port}"}))
+            rules = []
+            for name in p["RouteOrder"].split("-"):
+                for suffix, key in [("Sites","domain"),("Ip","ip")]:
+                    values = p[name.title()+suffix]
+                    if values:
+                        rules.append({"type":"field","outboundTag":name,key:values})
+            conf = dict(inbounds=[dict(listen=app.LOCAL,port=18211,protocol="http",settings={})],
+                        outbounds=outputs, routing=dict(domainStrategy=p["DomainStrategy"],rules=rules))
+            f = geo/"routes.json"
+            f.write_text(json.dumps(conf))
+            xr = subprocess.Popen([tree/"bin/xray-linux-amd64","run","-c",f],cwd=geo,
+                                   env=dict(os.environ,XRAY_LOCATION_ASSET=str(geo)))
+            def stop():
+                xr.terminate()
+                xr.wait(timeout=10)
+            stack.callback(stop)
+            for _ in range(80):
+                self.assertIsNone(xr.poll())
+                try:
+                    with socket.create_connection((app.LOCAL,18211),timeout=1):
+                        break
+                except ConnectionRefusedError:
+                    time.sleep(.1)
+            for site, expected in [("example.ru","direct"),("ozon.com","direct"),
+                                   ("google.ru","proxy"),("chatgpt.com","proxy"),
+                                   ("youtube.com","proxy"),("github.com","proxy"),
+                                   ("192.168.10.10","direct"),("149.154.167.50","proxy"),
+                                   ("1.1.1.1","proxy")]:
+                with closing(http.client.HTTPConnection(app.LOCAL,18211,timeout=4)) as conn:
+                    conn.request("GET","http://"+site+"/",headers={"Host":site})
+                    self.assertEqual(conn.getresponse().read().decode(),expected,site)
+
 
