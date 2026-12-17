@@ -32,6 +32,9 @@ CONF = Path("/etc/caddy/Caddyfile")
 UNITS = Path("/etc/systemd/system")
 LOCAL = "127.0.0.1"
 PANEL, SUB, VPN = 2053, 2096, 19443
+ROUTING_URL = ("https://raw.githubusercontent.com/alexzid8811-hash/"
+               "nastroika_serveravpn/main/HAPP_ROUTING.json")
+UPDATE_HOURS = 6
 ASSETS = {
     "ui": ("MHSanaei/3x-ui/releases/download/v3.12.0/x-ui-linux-amd64.tar.gz",
            "1ec662ba9339c97e827e8f6ddf6f3487421203dc95151bb587f68399416bafd2"),
@@ -80,16 +83,29 @@ def validate(cfg):
     for i, path in enumerate(paths):
         require(not any(path.startswith(other) or other.startswith(path)
                         for other in paths[:i]), "Конфликт путей Caddy.")
-    profile(cfg["routing"])
+    if cfg["routing"] != ROUTING_URL:
+        profile(cfg["routing"])  # Older snapshots can contain an inline profile.
+
+
+def destination(cfg):
+    """Apply the managed subscription policy only to the destination."""
+    validate(cfg)
+    uri = core.read_routing()
+    data = profile(uri)
+    require(core.PROFILE.stat().st_size <= 16384 and len(uri) <= 8192,
+            "Профиль превышает лимит удалённой маршрутизации 3X-UI.")
+    require(data.get("Name") == "Russia DIRECT - Global VPN"
+            and str(data.get("LastUpdated", "")).isdigit() and int(data["LastUpdated"]) > 0,
+            "Проверьте Name и LastUpdated профиля Happ.")
+    return dict(cfg, routing=ROUTING_URL)
 
 
 def fresh(domain):
     cfg = dict(domain=domain, panel="/"+secrets.token_hex(16)+"/", sub=numeric_path(),
                xhttp="/assets/"+secrets.token_hex(12)+"/", aliases=[],
-               routing=core.read_routing(), username="admin_"+secrets.token_hex(5),
+               routing=ROUTING_URL, username="admin_"+secrets.token_hex(5),
                password=secrets.token_urlsafe(24))
-    validate(cfg)
-    return cfg
+    return destination(cfg)
 
 
 def caddyfile(cfg):
@@ -202,12 +218,13 @@ def inspect_source(db, domain=None):
 
 def configure(db, cfg):
     validate(cfg)
+    require(cfg["routing"] == ROUTING_URL, "Ожидается источник GitHub.")
     d = cfg["domain"]
     values = dict(webBasePath=cfg["panel"], webListen=LOCAL, webPort=PANEL,
                   webDomain=d, webCertFile="", webKeyFile="", trustedProxyCIDRs="127.0.0.1/32,::1/128",
                   subListen=LOCAL, subPort=SUB, subDomain=d, subEnable="true",
                   subPath=cfg["sub"], subURI="https://"+d+cfg["sub"],
-                  subCertFile="", subKeyFile="", subEncrypt="true", subUpdates=3,
+                  subCertFile="", subKeyFile="", subEncrypt="true", subUpdates=UPDATE_HOURS,
                   subJsonEnable="false", subClashEnable="false", subEnableRouting="true",
                   subRoutingRules=cfg["routing"], subHappAutoDetect="true",
                   subRateLimitEnable="true", subRateLimit=60,
@@ -236,7 +253,9 @@ def check_link(cfg, link, uid):
 
 
 def check_subscription(cfg, headers, body, uid):
-    require(headers.get("Routing") == cfg["routing"]
+    require(headers.get("Profile-Update-Interval") == str(UPDATE_HOURS),
+            "Неверный интервал подписки Happ.")
+    require(profile(headers.get("Routing", "")) == profile(core.read_routing())
             and headers.get("Routing-Enable", "").lower() == "true",
             "Нет ожидаемого профиля маршрутизации Happ.")
     links = base64.b64decode(body.strip(), validate=True).decode().splitlines()
@@ -366,6 +385,11 @@ def verify(cfg, ip):
         require(len(lines) == 1 and lines[0].split()[3] == f"{LOCAL}:{port}",
                 f"Проверьте локальный порт {port}.")
     with closing(mig.open_snapshot(DB)) as db:
+        settings = mig.get_settings(db)
+        require(settings.get("subRoutingRules") == ROUTING_URL
+                and settings.get("subUpdates") == str(UPDATE_HOURS)
+                and settings.get("subEnableRouting") == "true",
+                "Проверьте источник GitHub и интервал подписки Happ.")
         require(inspect_source(db) == {k:v for k,v in cfg.items() if k != "password"},
                 "Параметры изменились после запуска.")
         clients = db.execute("""SELECT uuid,sub_id FROM clients WHERE enable=1
@@ -430,7 +454,7 @@ def main():
                 src = tmp/"source.sqlite3"
                 mig.pull_source(core, vars(args), src, ip)
                 with closing(mig.open_snapshot(src)) as db:
-                    cfg = inspect_source(db, args.domain)
+                    cfg = destination(inspect_source(db, args.domain))
             else:
                 domain = args.domain or core.dns_name(input("Домен нового VPS: ").strip())
                 cfg = fresh(domain)

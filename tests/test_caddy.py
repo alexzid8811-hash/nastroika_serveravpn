@@ -37,7 +37,7 @@ class CaddyTests(unittest.TestCase):
             app.caddyfile(dict(cfg, panel=cfg["sub"]))
 
     def test_happ_policy(self):
-        p = app.profile(self.cfg["routing"])
+        p = app.profile(app.core.read_routing())
         self.assertEqual(len(p["DirectSites"]), 50)
         self.assertEqual(len(p["ProxySites"]), 47)
         for group, rule in [("DirectSites", "domain:ru"), ("DirectSites", "domain:ozon.com"),
@@ -45,12 +45,44 @@ class CaddyTests(unittest.TestCase):
                             ("ProxyIp", "geoip:telegram"), ("DirectIp", "geoip:private")]:
             self.assertIn(rule, p[group])
 
+    def test_managed_subscription(self):
+        for source in (app.core.read_routing(), app.ROUTING_URL):
+            original = dict(self.cfg, routing=source)
+            target = app.destination(original)
+            self.assertEqual(original["routing"], source)
+            self.assertEqual(target, self.cfg)
+            with closing(sqlite3.connect(":memory:")) as db:
+                db.row_factory = sqlite3.Row
+                db.executescript("""
+                    CREATE TABLE settings(key TEXT PRIMARY KEY, value TEXT);
+                    CREATE TABLE hosts(address,port,security,sni,snis,host_header,path,
+                                       alpn,fingerprint,allow_insecure,updated_at);
+                    INSERT INTO hosts(port) VALUES (443);
+                    INSERT INTO settings VALUES ('subUpdates','3');
+                """)
+                app.mig.set_setting(db, "subRoutingRules", source)
+                app.configure(db, target)
+                settings = app.mig.get_settings(db)
+                self.assertEqual(settings["subUpdates"], "6")
+                self.assertEqual(settings["subRoutingRules"], app.ROUTING_URL)
+                self.assertEqual(settings["subEnableRouting"], "true")
+        with self.assertRaises(app.InstallError):
+            app.destination(dict(self.cfg, routing="https://example.org/rules"))
+
     def test_link(self):
         d = self.cfg["domain"]
         data = dict(mode="stream-up", type="xhttp", security="tls", encryption="none",
                     fp="firefox", host=d, sni=d, alpn="h2", path=self.cfg["xhttp"])
         url = f"vless://test@{d}:443?"
         app.check_link(self.cfg, url+urlencode(data), "test")
+        headers = {"Routing": app.core.read_routing(), "Routing-Enable": "true",
+                   "Profile-Update-Interval": "6"}
+        body = base64.b64encode((url+urlencode(data)).encode())
+        app.check_subscription(self.cfg, headers, body, "test")
+        for field, value in (("Profile-Update-Interval", "3"), ("Routing", app.ROUTING_URL),
+                             ("Routing-Enable", "false")):
+            with self.assertRaises(app.InstallError):
+                app.check_subscription(self.cfg, {**headers, field: value}, body, "test")
         for key, wrong in [("security","none"),("security","reality"),("sni","wrong"),
                            ("path","/other/"),("allowInsecure","1"),("pbk","key")]:
             with self.assertRaises(app.InstallError):
@@ -106,6 +138,8 @@ class CaddyTests(unittest.TestCase):
                            up=1,down=2,total=0,expiry_time=0)
                 db.execute("UPDATE hosts SET security='reality'")
                 app.mig.set_setting(db,"subPath","/sub/")
+                app.mig.set_setting(db,"subUpdates","3")
+                app.mig.set_setting(db,"subRoutingRules",app.core.read_routing())
             # Exercise the very same SQLite WAL transfer as SSH, on disposable data.
             target = tmp/"target"
             target.mkdir()
@@ -113,14 +147,17 @@ class CaddyTests(unittest.TestCase):
                             [os.sys.executable,"-c",app.mig.SNAPSHOT.replace(str(app.DB),str(dbpath))])
             env["XUI_DB_FOLDER"] = str(target)
             with closing(app.mig.open_snapshot(target/"x-ui.db",False)) as db, db:
-                cfg = app.inspect_source(db,"new.example.org")
+                cfg = app.destination(app.inspect_source(db,"new.example.org"))
                 self.assertEqual(cfg["aliases"],["/sub/"])
                 app.configure(db,cfg)
                 self.assertEqual(app.inspect_source(db),cfg)
+                self.assertEqual(app.mig.get_settings(db)["subUpdates"], "6")
                 self.assertEqual(tuple(db.execute("SELECT uuid,sub_id FROM clients").fetchone()),(uid,sid))
                 self.assertEqual(tuple(db.execute("SELECT up,down FROM client_traffics").fetchone()),(1,2))
             with closing(app.mig.open_snapshot(dbpath)) as db:
                 self.assertEqual(app.mig.get_settings(db)["subPath"],"/sub/")
+                self.assertEqual(app.mig.get_settings(db)["subUpdates"], "3")
+                self.assertEqual(app.mig.get_settings(db)["subRoutingRules"], app.core.read_routing())
                 self.assertEqual(db.execute("SELECT security FROM hosts").fetchone()[0],"reality")
             conf = tmp/"Caddyfile"
             conf.write_text(app.caddyfile(cfg))
@@ -135,7 +172,12 @@ class CaddyTests(unittest.TestCase):
                                          "Accept":"text/plain","User-Agent":"Happ/1.0"})
                             res = conn.getresponse()
                             self.assertEqual(res.status,200)
-                            app.check_subscription(cfg,res.headers,res.read(),uid)
+                            body = res.read()
+                            # The first fetch of a remote source can finish after startup.
+                            if not res.headers.get("Routing"):
+                                time.sleep(.5)
+                                continue
+                            app.check_subscription(cfg,res.headers,body,uid)
                         break
                     except ConnectionRefusedError:
                         time.sleep(.25)
@@ -193,7 +235,7 @@ class CaddyTests(unittest.TestCase):
         from threading import Thread
         from contextlib import ExitStack
         import hashlib
-        p = app.profile(self.cfg["routing"])
+        p = app.profile(app.core.read_routing())
         geo = tmp/"geo"
         geo.mkdir()
         for filename, digest in [
