@@ -5,7 +5,7 @@ if [[ ${1:-} == --legacy-reality ]]; then
     entry=install.py
 fi
 
-# Самостоятельный запуск с GitHub. Для работы из клона можно вызвать install.py напрямую.
+# Основной режим Caddy TLS. Старый режим REALITY выбирается явным флагом.
 source_url=https://raw.githubusercontent.com/alexzid8811-hash/nastroika_serveravpn/main
 check_only=false
 export_only=false
@@ -50,7 +50,7 @@ startdir=$PWD
 trap cleanup EXIT
 cd "$workdir"
 for file in install.py migration.py HAPP_ROUTING.json caddy_setup.py; do
-    curl --fail --silent --show-error --location --proto '=https' --retry 3 \
+    curl -q --fail --silent --show-error --location --proto '=https' --retry 3 \
         --connect-timeout 15 --max-time 90 "$source_url/$file" --output "$file"
 done
 
@@ -58,7 +58,7 @@ if ! sha256sum --check --quiet <<'CHECKSUMS'
 04070068e1866b14809240dfc06907172e9f6e843ec3a3f66788e7aa81088ecd  install.py
 eb6528f0377d0ce52fe4677755ba4cd7bb11b401688d497b50aec03d6cc42278  migration.py
 13b08274791418093cac78e83b33e1a492421181f801dfa7112f72d0e31e107d  HAPP_ROUTING.json
-3b4e70cd415f5372da8b38464c6be5c5a13ae7308c437fa7fb2090cd73ba0c66  caddy_setup.py
+7206d25cbb9d314da4e4bdcdffeb5ffb87346eb3428c9a47388347c73ebb908d  caddy_setup.py
 CHECKSUMS
 then
     echo 'Контрольные суммы файлов не совпали. Загрузите свежую версию install.sh с GitHub.' >&2

@@ -5,6 +5,8 @@ import json
 import os
 from pathlib import Path
 import secrets
+import socket
+from unittest.mock import patch
 import sqlite3
 import subprocess
 import tempfile
@@ -71,6 +73,7 @@ class CaddyTests(unittest.TestCase):
             env = dict(os.environ, XUI_DB_FOLDER=str(dbdir), XUI_LOG_FOLDER=str(tmp/"logs"))
             subprocess.run([exe,"migrate"],check=True,cwd=tree,env=env)
             cfg = self.cfg
+            password = cfg["password"]
             dbpath = dbdir/"x-ui.db"
             with closing(app.mig.open_snapshot(dbpath,False)) as db, db:
                 self.assertTrue(app.command(tree/"bin/xray-linux-amd64", "version").stdout.startswith("Xray 26.11.9 "))
@@ -110,7 +113,48 @@ class CaddyTests(unittest.TestCase):
                         time.sleep(.25)
                 else:
                     self.fail("Subscription not ready")
+                self.https_checks(tmp, tree, cfg, uid, sid, password)
             finally:
                 server.terminate()
                 server.wait(timeout=15)
+
+    def https_checks(self, tmp, tree, cfg, uid, sid, password):
+        domain = cfg["domain"]
+        cert = tmp/"test.pem"
+        key = tmp/"test.key"
+        app.command("openssl","req","-x509","-newkey","rsa:2048","-nodes","-days","1",
+                    "-subj","/CN="+domain,"-addext","subjectAltName=DNS:"+domain,
+                    "-keyout",key,"-out",cert)
+        conf = tmp/"Caddyfile"
+        site = app.caddyfile(cfg).replace(domain+" {",domain+":18443 {\n"
+                  f"    bind 127.0.0.1\n    tls {cert} {key}",1)
+        conf.write_text("{\n    auto_https disable_redirects\n    admin off\n}\n"+site)
+        proxy = subprocess.Popen([tmp/"caddy","run","--config",conf],cwd=tmp,
+                                 env=dict(os.environ, HOME=str(tmp)))
+        try:
+            opts = {"domain":domain,"ip":app.LOCAL,"panel_port":18443}
+            with patch.dict(os.environ,SSL_CERT_FILE=str(cert)):
+                for _ in range(60):
+                    self.assertIsNone(proxy.poll())
+                    try:
+                        app.core.https(opts,18443,cfg["panel"],"panel")
+                        break
+                    except ConnectionRefusedError:
+                        time.sleep(.25)
+                app.core.verify_panel_login(opts,dict(cfg,password=password,
+                                            panel_path=cfg["panel"].strip("/")))
+                for prefix in [cfg["sub"],*cfg["aliases"]]:
+                    headers, body = app.core.https(opts,18443,prefix+sid,"sub",
+                                      {"User-Agent":"Happ/4.8.11","Accept":"text/plain"})
+                    app.check_subscription(cfg,headers,body,uid)
+                with socket.create_connection((app.LOCAL,app.VPN),timeout=4):
+                    pass
+                run = json.loads((tree/"bin/config.json").read_text())
+                v = next(i for i in run["inbounds"] if i["protocol"]=="vless")
+                self.assertEqual(v["listen"],app.LOCAL)
+                self.assertEqual(v["settings"]["clients"][0]["id"],uid)
+                self.assertEqual(v["streamSettings"]["xhttpSettings"]["path"],cfg["xhttp"])
+        finally:
+            proxy.terminate()
+            proxy.wait(timeout=12)
 
