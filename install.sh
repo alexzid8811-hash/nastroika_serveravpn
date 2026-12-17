@@ -58,7 +58,7 @@ if ! sha256sum --check --quiet <<'CHECKSUMS'
 04070068e1866b14809240dfc06907172e9f6e843ec3a3f66788e7aa81088ecd  install.py
 eb6528f0377d0ce52fe4677755ba4cd7bb11b401688d497b50aec03d6cc42278  migration.py
 13b08274791418093cac78e83b33e1a492421181f801dfa7112f72d0e31e107d  HAPP_ROUTING.json
-88bceba61ce5070b7fcd32da83fe00ae1ca5f4b35fd47ca35cad90c2c8ac4455  caddy_setup.py
+3b4e70cd415f5372da8b38464c6be5c5a13ae7308c437fa7fb2090cd73ba0c66  caddy_setup.py
 CHECKSUMS
 then
     echo 'Контрольные суммы файлов не совпали. Загрузите свежую версию install.sh с GitHub.' >&2

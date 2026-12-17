@@ -159,7 +159,8 @@ def inspect_source(db, domain=None):
     required = {"users", "settings", "hosts", "inbounds", "clients",
                 "client_inbounds", "client_traffics", "api_tokens"}
     require(required <= mig.tables(db), "Нужна SQLite 3X-UI v3.12.0.")
-    require(not db.execute("SELECT 1 FROM sqlite_master WHERE type='trigger'").fetchone(),
+    require(all(re.fullmatch(r"snapshot_revision_[a-z_]+_(insert|update)", row[0])
+                for row in db.execute("SELECT name FROM sqlite_master WHERE type='trigger'")),
             "База со сторонними триггерами не поддерживается.")
     for t in ("nodes", "inbound_fallbacks", "client_external_links"):
         if t in mig.tables(db):

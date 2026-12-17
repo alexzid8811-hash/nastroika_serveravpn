@@ -73,6 +73,7 @@ class CaddyTests(unittest.TestCase):
             cfg = self.cfg
             dbpath = dbdir/"x-ui.db"
             with closing(app.mig.open_snapshot(dbpath,False)) as db, db:
+                self.assertTrue(app.command(tree/"bin/xray-linux-amd64", "version").stdout.startswith("Xray 26.11.9 "))
                 app.create(db,cfg)
                 app.configure(db,cfg)
                 self.assertFalse(db.execute("SELECT 1 FROM clients").fetchone())
