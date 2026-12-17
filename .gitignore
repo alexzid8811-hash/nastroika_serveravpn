@@ -5,3 +5,10 @@ install-result.env
 *.log
 *.pem
 *.key
+
+*.sqlite3
+*.sqlite3-*
+*.db
+*.db-*
+*.zip
+*.tar.gz

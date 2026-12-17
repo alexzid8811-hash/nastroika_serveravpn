@@ -1,0 +1,15 @@
+name: Offline installer checks
+on:
+  push:
+    branches: [main, 'feature/**']
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  checks:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: bash -n install.sh
+      - run: python3 -m py_compile install.py migration.py
+      - run: python3 -m unittest discover -s tests -v

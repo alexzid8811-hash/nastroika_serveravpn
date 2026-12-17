@@ -22,13 +22,12 @@ import tempfile
 import time
 import urllib.request
 import uuid
+import zipfile
+import sqlite3
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
 
-VERSION = "v3.12.0"
-INSTALL_URL = f"https://raw.githubusercontent.com/MHSanaei/3x-ui/{VERSION}/install.sh"
-INSTALL_SHA256 = "74e7a67841e0390ca98bbcb91c1a931c2824eea0c8c4314214cdf8fafb787ec1"
 WORK = Path("/root/3x-ui-bootstrap")
 STATE = WORK / "state.json"
 LOG = WORK / "install.log"
@@ -118,6 +117,100 @@ def public_addresses():
     return addresses
 
 
+def github_json(repo, endpoint):
+    request = urllib.request.Request(
+        f"https://api.github.com/repos/{repo}/{endpoint}",
+        headers={"User-Agent": "nastroika-serveravpn", "Accept": "application/vnd.github+json"})
+    with urllib.request.urlopen(request, timeout=30) as response:
+        return json.load(response)
+
+
+def stable_release(repo, tag=None):
+    if tag is not None and not re.fullmatch(r"v[0-9]+(?:\.[0-9]+){1,3}", tag):
+        raise InstallError("Недопустимый сохранённый тег релиза.")
+    release = github_json(repo, "releases/latest" if tag is None else f"releases/tags/{tag}")
+    version = release.get("tag_name", "")
+    if (release.get("draft") or release.get("prerelease")
+            or not re.fullmatch(r"v[0-9]+(?:\.[0-9]+){1,3}", version)
+            or (tag and version != tag)):
+        raise InstallError(f"Не найден стабильный релиз {repo}.")
+    return release
+
+
+def upstream_script(version):
+    obj = github_json("MHSanaei/3x-ui", f"contents/install.sh?ref={version}")
+    if obj.get("encoding") != "base64" or obj.get("type") != "file":
+        raise InstallError("Не удалось получить официальный install.sh.")
+    script = base64.b64decode(obj["content"])
+    # Git blob object ID is supplied by the official GitHub contents API.
+    # This checks integrity, not an independent publisher signature.
+    blob = b"blob " + str(len(script)).encode() + b"\0" + script
+    if hashlib.sha1(blob).hexdigest() != obj.get("sha"):
+        raise InstallError("Git blob официального install.sh не совпал.")
+    if not all(marker in script for marker in
+               (b"XUI_NONINTERACTIVE", b"XUI_DB_TYPE", b"XUI_API_TOKEN", b"install-result.env")):
+        raise InstallError("Новый официальный установщик изменил интерфейс. Установка остановлена.")
+    return script
+
+
+def ensure_latest_xray(tag):
+    release = stable_release("XTLS/Xray-core", tag)
+    expected = tag.removeprefix("v")
+    current = command(XRAY, "version").stdout.splitlines()[0]
+    if re.match(r"^Xray\s+" + re.escape(expected) + r"(?:\s|$)", current):
+        print(f"Xray {expected} уже установлен.")
+        return
+    asset = next((a for a in release.get("assets", []) if a.get("name") == "Xray-linux-64.zip"), None)
+    if not asset or not re.fullmatch(r"sha256:[0-9a-f]{64}", asset.get("digest") or ""):
+        raise InstallError("У официального Xray отсутствует SHA-256 архива.")
+    url = f"https://github.com/XTLS/Xray-core/releases/download/{tag}/Xray-linux-64.zip"
+    if asset.get("browser_download_url") != url or not 0 < asset.get("size", 0) <= 200 * 1024**2:
+        raise InstallError("Неожиданный архив Xray.")
+    with tempfile.TemporaryDirectory(dir=WORK) as directory:
+        archive = Path(directory) / "xray.zip"
+        command("curl", "--fail", "--silent", "--show-error", "--location",
+                "--proto", "=https", "--max-time", "180", "--output", archive, url, log=True)
+        if archive.stat().st_size != asset["size"] or hashlib.file_digest(
+                archive.open("rb"), "sha256").hexdigest() != asset["digest"][7:]:
+            raise InstallError("SHA-256 Xray не совпадает.")
+        with zipfile.ZipFile(archive) as package:
+            # Do not unpack arbitrary paths or overwrite panel-specific geodata.
+            for name in ("xray", "geoip.dat", "geosite.dat"):
+                info = package.getinfo(name)
+                if info.file_size > 200 * 1024**2:
+                    raise InstallError("Слишком большой файл Xray.")
+                (Path(directory) / name).write_bytes(package.read(info))
+        candidate = Path(directory) / "xray"
+        candidate.chmod(0o755)
+        if not re.match(r"^Xray\s+" + re.escape(expected) + r"(?:\s|$)",
+                        command(candidate, "version").stdout):
+            raise InstallError("Версия скачанного Xray не совпадает.")
+        command("systemctl", "stop", "x-ui", log=True)
+        for name, destination in (("xray", XRAY), ("geoip.dat", XRAY.parent / "geoip.dat"),
+                                  ("geosite.dat", XRAY.parent / "geosite.dat")):
+            temp = destination.with_name(destination.name + ".bootstrap-new")
+            shutil.copyfile(Path(directory) / name, temp)
+            temp.chmod(0o755 if name == "xray" else 0o644)
+            temp.replace(destination)
+        command("systemctl", "start", "x-ui", log=True)
+    print(f"Установлен Xray {expected}.")
+
+
+def choose_mode(options, check_only):
+    mode = options.pop("mode")
+    if mode is None:
+        if check_only or not sys.stdin.isatty() or STATE.exists():
+            return "install"
+        print("\n1. Чистая установка VPN\n2. Перенос VPN с другого сервера по SSH\n0. Выход")
+        choice = input("Выберите режим: ").strip()
+        if choice == "0":
+            sys.exit(0)
+        if choice not in ("1", "2"):
+            raise InstallError("Выберите 1 или 2.")
+        mode = "install" if choice == "1" else "migrate"
+    return mode
+
+
 def read_options():
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--ip", help="публичный IPv4 VPS, по умолчанию определяется автоматически")
@@ -132,10 +225,28 @@ def read_options():
                         metavar=("PRIMARY", "SECONDARY"), help="два TCP-порта VLESS (14443 и 24443)")
     parser.add_argument("--reality-host", type=dns_name, default="www.pinterest.com",
                         help="домен назначения REALITY (www.pinterest.com)")
+    parser.add_argument("--mode", choices=("install", "migrate", "export"), help="режим установки, переноса или экспорта SQLite")
+    parser.add_argument("--source", help="IP или домен старого VPS (SSH)")
+    parser.add_argument("--ssh-port", type=int, default=22)
+    parser.add_argument("--ssh-user", default="root")
+    parser.add_argument("--ssh-key", help="локальный путь к приватному SSH-ключу")
+    parser.add_argument("--restore-db", help="восстановить из ранее сохранённого снимка SQLite вместо SSH")
+    parser.add_argument("--full-test", action="store_true", help="проверить передачу 1, 10 и 100 МБ вместо 1 МБ")
     parser.add_argument("--check", action="store_true", help="проверить параметры без установки")
     options = vars(parser.parse_args())
     check_only = options.pop("check")
     skip_domain = options.pop("no_domain")
+    mode = choose_mode(options, check_only)
+    migration = {key: options.pop(key) for key in
+                 ("source", "ssh_port", "ssh_user", "ssh_key", "restore_db")}
+    full_test = options.pop("full_test")
+    if mode != "install":
+        if check_only:
+            parser.error("--check поддерживается только в режиме install")
+        if mode == "export":
+            return options, check_only, skip_domain, mode, migration, full_test
+    elif migration["source"] or migration["restore_db"]:
+        parser.error("--source и --restore-db требуют --mode migrate")
     if options["ip"] is None:
         addresses = public_addresses()
         if len(addresses) != 1:
@@ -154,7 +265,7 @@ def read_options():
         parser.error("для панели, подписки и входящих VLESS нужны разные порты")
     if 2096 in ports and options["sub_port"] != 2096:
         parser.error("порт 2096 зарезервирован для первоначального запуска подписки 3X-UI")
-    return options, check_only, skip_domain
+    return options, check_only, skip_domain, mode, migration, full_test
 
 
 def read_routing():
@@ -195,14 +306,16 @@ def select_domain(options, skip_domain, previous=None):
     if prompt:
         print(f"Для установки с доменом создайте запись A на {address} в No-IP "
               "(https://www.noip.com/) или у своего DNS-провайдера.")
-        print("Введите только имя, например myserver.ddns.net. Чтобы использовать IP, нажмите Enter.")
+        print("Введите имя, например myserver.ddns.net.")
     while True:
         if prompt:
             try:
-                value = input("Домен (Enter — пропустить): ").strip()
+                value = input("Домен: ").strip()
             except EOFError:
                 raise InstallError("Ввод прерван. Укажите --domain или --no-domain.") from None
         if not value:
+            if not skip_domain and previous is None:
+                raise InstallError("Укажите домен или явный параметр --no-domain для режима IP.")
             print("Панель и подписка будут доступны по IP без домена.")
             return
         try:
@@ -212,7 +325,7 @@ def select_domain(options, skip_domain, previous=None):
             if not prompt:
                 raise InstallError(str(error)) from None
             print(f"Не удалось подтвердить домен — {error}")
-            print("Проверьте имя и дождитесь обновления DNS. Повторите ввод или нажмите Enter.")
+            print("Проверьте имя и дождитесь обновления DNS. Повторите ввод.")
             continue
         options["domain"] = host
         print(f"Домен {host} указывает на {address}.")
@@ -258,12 +371,19 @@ def install_panel(options, state):
         raise InstallError(f"Папка {cert_path.parent} уже используется. Нужен свежий VPS.")
     check_free_ports([80, 2096, options["panel_port"], options["sub_port"], *options["vless_ports"]])
     check_reality_host(options["reality_host"])
-    print(f"Загружаю 3X-UI {VERSION} с GitHub.", flush=True)
-    with urllib.request.urlopen(INSTALL_URL, timeout=30) as response:
-        script = response.read(1024 * 1024)
-    if hashlib.sha256(script).hexdigest() != INSTALL_SHA256:
-        raise InstallError("SHA-256 установщика 3X-UI не совпадает с закреплённой суммой.")
-    script_path = WORK / f"upstream-{VERSION}.sh"
+    # Update only VPN dependencies on the destination, after preflight.
+    command("apt-get", "update", log=True)
+    command("apt-get", "install", "-y", "python3", "iproute2", "curl", "ca-certificates",
+            "openssh-client", "openssl", "ufw", "cron", log=True,
+            env={**os.environ, "DEBIAN_FRONTEND": "noninteractive"})
+    version = state["setup"]["release"]
+    release = stable_release("MHSanaei/3x-ui", version)
+    names = {asset["name"] for asset in release.get("assets", [])}
+    if not {"x-ui-linux-amd64.tar.gz", "x-ui-linux-amd64.tar.gz.sha256"} <= names:
+        raise InstallError("У официального релиза отсутствует архив панели или его SHA-256.")
+    print(f"Загружаю 3X-UI {version} с GitHub.", flush=True)
+    script = upstream_script(version)
+    script_path = WORK / f"upstream-{version}.sh"
     script_path.write_bytes(script)
     command("bash", "-n", script_path, log=True)
     save_state(state)
@@ -277,7 +397,7 @@ def install_panel(options, state):
                XUI_PANEL_PORT=str(options["panel_port"]), XUI_USERNAME=state["username"],
                XUI_PASSWORD=state["password"], XUI_WEB_BASE_PATH=state["panel_path"])
     with tempfile.TemporaryDirectory(dir=WORK) as install_dir:
-        command("bash", script_path, VERSION, log=True, env=env, cwd=install_dir)
+        command("bash", script_path, version, log=True, env=env, cwd=install_dir)
 
 
 def read_install_result(options, state):
@@ -311,6 +431,7 @@ def ensure_tls(options):
 
     if not ACME.is_file():
         raise InstallError(f"ACME.sh недоступен. Проверьте {LOG}.")
+    command(ACME, "--upgrade", "--auto-upgrade", log=True)
     command("systemctl", "stop", "x-ui", log=True)
     install_cert = [ACME, "--install-cert", "-d", host, "--fullchain-file", cert, "--key-file", key]
     if not valid_certificate():
@@ -394,7 +515,7 @@ def reality_keys():
             "spider": "/" + secrets.token_hex(10)}
 
 
-def inbound_payload(options, port, order, keys):
+def inbound_payload(options, port, order, keys, xhttp_path):
     host = options["reality_host"]
     return {
         "remark": f"VLESS-XHTTP-{port}", "listen": options["ip"], "port": port,
@@ -403,7 +524,7 @@ def inbound_payload(options, port, order, keys):
         "shareAddr": options.get("domain", ""), "excludeFromSub": False,
         "settings": {"clients": [], "decryption": "none", "encryption": "none"},
         "streamSettings": {"network": "xhttp", "security": "reality",
-                           "xhttpSettings": {"path": "/api/v1", "mode": "auto",
+                           "xhttpSettings": {"path": xhttp_path, "mode": "auto",
                                              "xPaddingBytes": "100-1000", "scMaxBufferedPosts": 30},
                            "realitySettings": {"target": f"{host}:443", "serverNames": [host],
                                                "privateKey": keys["private"], "shortIds": [keys["short"]],
@@ -427,12 +548,13 @@ def configure_panel(api, options, state, routing):
         if key not in state["reality"]:
             state["reality"][key] = reality_keys()
             save_state(state)
-        payload = inbound_payload(options, port, order, state["reality"][key])
+        payload = inbound_payload(options, port, order, state["reality"][key], state["xhttp_path"])
         existing = next((item for item in inbounds if item["port"] == port), None)
         if existing:
             stream = existing.get("streamSettings") or {}
             if (existing["remark"] != payload["remark"] or existing["listen"] != address
                     or existing["protocol"] != "vless" or stream.get("network") != "xhttp"
+                    or stream.get("xhttpSettings", {}).get("path") != state["xhttp_path"]
                     or stream.get("realitySettings", {}).get("privateKey") != state["reality"][key]["private"]):
                 raise InstallError(f"В панели уже используется TCP-порт {port}.")
         else:
@@ -465,7 +587,7 @@ def configure_panel(api, options, state, routing):
     command("systemctl", "restart", "x-ui", log=True)
 
 
-def verify_subscription(host, ports, uuid_value, routing, headers, body):
+def verify_subscription(host, ports, uuid_value, routing, headers, body, xhttp_path=None):
     if headers.get("Routing") != routing or headers.get("Routing-Enable", "").lower() != "true":
         raise InstallError("HTTPS-подписка вернула неверный профиль Happ.")
     try:
@@ -477,6 +599,7 @@ def verify_subscription(host, ports, uuid_value, routing, headers, body):
             query = parse_qs(item.query)
             if (item.scheme != "vless" or item.hostname != host or item.username != uuid_value
                     or query.get("type") != ["xhttp"] or query.get("security") != ["reality"]
+                    or (xhttp_path is not None and query.get("path") != [xhttp_path])
                     or not all(query.get(key) for key in ("pbk", "sid", "sni"))):
                 raise ValueError
     except ValueError:
@@ -505,7 +628,7 @@ def verify_panel_login(options, state):
         raise InstallError("Панель отклонила сохранённые данные входа. Проверьте настройки 3X-UI.")
 
 
-def verify_and_export(options, state, routing):
+def verify_and_export(options, state, routing, full_test=False):
     host = public_host(options)
     panel_path = f"/{state['panel_path']}/"
     wait_ready(lambda: https(options, options["panel_port"], panel_path, "Панель"), "Панель")
@@ -514,7 +637,8 @@ def verify_and_export(options, state, routing):
     headers, body = wait_ready(
         lambda: https(options, options["sub_port"], path, "Подписка",
                       {"User-Agent": "Happ/1.0", "Accept": "text/plain"}), "Подписка")
-    links = verify_subscription(host, options["vless_ports"], state["uuid"], routing, headers, body)
+    links = verify_subscription(host, options["vless_ports"], state["uuid"], routing, headers, body,
+                                state["xhttp_path"])
     command("systemctl", "is-active", "x-ui")
     command("systemctl", "is-enabled", "x-ui")
     command(XRAY, "run", "-test", "-config", "bin/config.json", log=True, cwd=XUI)
@@ -524,10 +648,71 @@ def verify_and_export(options, state, routing):
                 pass
 
     wait_ready(check_inbounds, "Служба VLESS")
-    write_private(ACCESS, "\n".join([
-        *panel_access(options, state), f"Подписка Happ: https://{host}:{options['sub_port']}{path}",
-        *links, "",
-    ]))
+    access_lines = [*panel_access(options, state),
+                    f"Подписка Happ: https://{host}:{options['sub_port']}{path}", *links]
+    write_private(ACCESS, "\n".join([*access_lines, "Проверка передачи трафика ещё не завершена.", ""]))
+    for link in links:
+        test_vless(link, full_test)
+    write_private(ACCESS, "\n".join([*access_lines, "Локальная проверка передачи трафика пройдена.", ""]))
+
+
+def test_vless(link, full_test=False):
+    item = urlsplit(link)
+    q = parse_qs(item.query)
+    def field(name, default=""):
+        return q.get(name, [default])[0]
+    xhttp = {"path": field("path", "/"), "mode": field("mode", "auto")}
+    if field("host"):
+        xhttp["host"] = field("host")
+    if field("extra"):
+        xhttp["extra"] = json.loads(field("extra"))
+    if item.scheme != "vless" or field("type") != "xhttp" or field("security") != "reality":
+        raise InstallError("Для теста требуется VLESS XHTTP REALITY.")
+    with socket.socket() as reserve:
+        reserve.bind(("127.0.0.1", 0))
+        port = reserve.getsockname()[1]
+    config = {"log": {"loglevel": "warning"},
+              "inbounds": [{"listen": "127.0.0.1", "port": port, "protocol": "socks",
+                            "settings": {"auth": "noauth", "udp": False}}],
+              "outbounds": [{"protocol": "vless", "settings": {"vnext": [{
+                  "address": item.hostname, "port": item.port,
+                  "users": [{"id": item.username, "encryption": field("encryption", "none")}]}]},
+                  "streamSettings": {"network": "xhttp", "security": "reality",
+                      "xhttpSettings": xhttp, "realitySettings": {
+                          "serverName": field("sni"), "publicKey": field("pbk"),
+                          "shortId": field("sid"), "fingerprint": field("fp", "firefox"),
+                          "spiderX": field("spx", "/")}}}]}
+    with tempfile.TemporaryDirectory(dir=WORK) as directory:
+        config_file = Path(directory) / "client.json"
+        write_private(config_file, json.dumps(config))
+        command(XRAY, "run", "-test", "-config", config_file, log=True, cwd=XUI)
+        with LOG.open("a", encoding="utf-8") as log:
+            process = subprocess.Popen([str(XRAY), "run", "-config", str(config_file)],
+                                       stdin=subprocess.DEVNULL, stdout=log, stderr=log, cwd=XUI)
+            try:
+                def ready():
+                    if process.poll() is not None:
+                        raise InstallError("Тестовый Xray завершился.")
+                    with socket.create_connection(("127.0.0.1", port), timeout=1):
+                        pass
+                wait_ready(ready, "Тестовый SOCKS")
+                sizes = (1_000_000, 10_000_000, 100_000_000) if full_test else (1_000_000,)
+                for size in sizes:
+                    result = command("curl", "--fail", "--silent", "--show-error",
+                                     "--noproxy", "", "--proxy", f"socks5h://127.0.0.1:{port}",
+                                     "--max-time", "300", "--output", "/dev/null",
+                                     "--write-out", "%{http_code} %{size_download}",
+                                     f"https://speed.cloudflare.com/__down?bytes={size}")
+                    if result.stdout.strip() != f"200 {size}":
+                        raise InstallError(f"Неполная передача VPN через {item.port}: ожидается {size} байт.")
+                    print(f"VLESS {item.port}: успешно передано {size} байт.")
+            finally:
+                process.terminate()
+                try:
+                    process.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.wait()
 
 
 def remove_install_token(api):
@@ -545,7 +730,7 @@ def remove_install_token(api):
     api(f"/setting/apiTokens/delete/{token['id']}", {"expectedScope": "admin"})
 
 
-def deploy(options, routing, skip_domain=False):
+def deploy(options, routing, skip_domain=False, full_test=False):
     import fcntl
 
     os.umask(0o077)
@@ -563,17 +748,28 @@ def deploy(options, routing, skip_domain=False):
         if needs_install:
             check_new_server()
         select_domain(options, skip_domain, previous=state["setup"] if state else None)
-        setup = {**options, "release": VERSION, "routing": hashlib.sha256(routing.encode()).hexdigest()}
+        if state and state.get("mode") == "migrate":
+            raise InstallError("Обнаружена миграция. Не запускайте чистую установку поверх неё.")
+        releases = ({"release": state["setup"]["release"], "xray_release": state["setup"].get("xray_release")}
+                    if state else {"release": stable_release("MHSanaei/3x-ui")["tag_name"],
+                                   "xray_release": stable_release("XTLS/Xray-core")["tag_name"]})
+        setup = {**options, **releases, "routing": hashlib.sha256(routing.encode()).hexdigest()}
+        if state and "xray_release" not in state["setup"]:
+            setup.pop("xray_release")
         if state is None:
             state = {"setup": setup, "username": "admin_" + secrets.token_hex(5),
                      "password": secrets.token_hex(24), "panel_path": secrets.token_hex(16),
                      "sub_path": secrets.token_hex(12), "sub_id": secrets.token_hex(12),
-                     "uuid": str(uuid.uuid4()), "reality": {}, "configured": False}
+                     "uuid": str(uuid.uuid4()), "reality": {}, "configured": False,
+                     "xhttp_path": "/assets/" + secrets.token_hex(12) + "/"}
         elif state["setup"] != setup:
             raise InstallError("Повторите запуск с исходными параметрами и тем же профилем.")
+        state.setdefault("xhttp_path", "/api/v1")  # legacy installations retain their existing links
         if not state["configured"]:
             if needs_install:
                 install_panel(options, state)
+            if setup.get("xray_release"):
+                ensure_latest_xray(setup["xray_release"])
             token = read_install_result(options, state)
 
             def api(endpoint, payload=None):
@@ -586,17 +782,27 @@ def deploy(options, routing, skip_domain=False):
             configure_panel(api, options, state, routing)
             allow_ufw([options["panel_port"], options["sub_port"], *options["vless_ports"]])
 
-        verify_and_export(options, state, routing)
         if not state["configured"]:
             remove_install_token(api)
             state["configured"] = True
             save_state(state)
+        verify_and_export(options, state, routing, full_test)
         print(f"Готово. Подписка Happ и данные доступа записаны в {ACCESS}.")
         print(*panel_access(options, state), sep="\n")
 
 
 def main():
-    options, check_only, skip_domain = read_options()
+    options, check_only, skip_domain, mode, migration, full_test = read_options()
+    if mode != "install":
+        if sys.platform != "linux" or os.geteuid() != 0:
+            raise InstallError("Запустите от root на Ubuntu VPS.")
+        from migration import export_local, migrate
+        if mode == "export":
+            export_local(sys.modules[__name__])
+            return
+        check_host(options["ip"])
+        migrate(sys.modules[__name__], options, migration, full_test)
+        return
     routing = read_routing()
     if check_only:
         select_domain(options, skip_domain)
@@ -605,7 +811,7 @@ def main():
     if sys.platform != "linux" or os.geteuid() != 0:
         raise InstallError("Запустите установщик от root на Ubuntu VPS.")
     check_host(options["ip"])
-    deploy(options, routing, skip_domain)
+    deploy(options, routing, skip_domain, full_test)
 
 
 if __name__ == "__main__":
@@ -617,6 +823,7 @@ if __name__ == "__main__":
     except InstallError as error:
         print(error, file=sys.stderr)
         sys.exit(1)
-    except (OSError, ValueError, KeyError, http.client.HTTPException) as error:
+    except (OSError, ValueError, KeyError, sqlite3.Error, subprocess.TimeoutExpired,
+            argparse.ArgumentTypeError, http.client.HTTPException, zipfile.BadZipFile) as error:
         print(f"Установка остановлена ({type(error).__name__}). Проверьте {LOG}.", file=sys.stderr)
         sys.exit(1)
