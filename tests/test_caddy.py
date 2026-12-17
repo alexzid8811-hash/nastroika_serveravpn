@@ -1,0 +1,115 @@
+"""No production addresses or credentials. Integration uses disposable release binaries."""
+import base64
+import http.client
+import json
+import os
+from pathlib import Path
+import secrets
+import sqlite3
+import subprocess
+import tempfile
+import time
+import unittest
+import uuid
+from contextlib import closing
+from urllib.parse import urlencode
+
+import caddy_setup as app
+
+
+class CaddyTests(unittest.TestCase):
+    def setUp(self):
+        self.cfg = app.fresh("vpn.example.org")
+
+    def test_paths_and_xff(self):
+        cfg = self.cfg
+        self.assertRegex(cfg["sub"], r"^/[0-9]{4}/$")
+        config = app.caddyfile(cfg)
+        self.assertEqual(config.count("header_up -X-Forwarded-For"), 1)
+        self.assertIn("h2c://127.0.0.1:19443", config)
+        self.assertNotIn("/sub/", config)
+        for key in ("panel", "xhttp", "sub"):
+            with self.assertRaises(app.InstallError):
+                app.caddyfile(dict(cfg, **{key: "/\nimport evil/"}))
+        with self.assertRaises(app.InstallError):
+            app.caddyfile(dict(cfg, panel=cfg["sub"]))
+
+    def test_happ_policy(self):
+        p = app.profile(self.cfg["routing"])
+        self.assertEqual(len(p["DirectSites"]), 50)
+        self.assertEqual(len(p["ProxySites"]), 47)
+        for group, rule in [("DirectSites", "domain:ru"), ("DirectSites", "domain:ozon.com"),
+                            ("ProxySites", "domain:google.ru"), ("ProxySites", "geosite:openai"),
+                            ("ProxyIp", "geoip:telegram"), ("DirectIp", "geoip:private")]:
+            self.assertIn(rule, p[group])
+
+    def test_link(self):
+        d = self.cfg["domain"]
+        data = dict(mode="stream-up", type="xhttp", security="tls", encryption="none",
+                    fp="firefox", host=d, sni=d, alpn="h2", path=self.cfg["xhttp"])
+        url = f"vless://test@{d}:443?"
+        app.check_link(self.cfg, url+urlencode(data), "test")
+        for key, wrong in [("security","none"),("security","reality"),("sni","wrong"),
+                           ("path","/other/"),("allowInsecure","1"),("pbk","key")]:
+            with self.assertRaises(app.InstallError):
+                app.check_link(self.cfg, url+urlencode(dict(data, **{key:wrong})), "test")
+
+    @unittest.skipUnless(os.getenv("RUNNER_OS") == "Linux" or os.getenv("VPN_INTEGRATION"),
+                         "requires disposable Linux runner")
+    def test_real_panel_and_migration(self):
+        with tempfile.TemporaryDirectory() as name:
+            tmp = Path(name)
+            for artifact in ("ui","caddy"):
+                app.fetch(artifact, tmp)
+            tree = tmp/"x-ui"
+            exe = tree/"x-ui"
+            self.assertTrue(any((tree/f).exists() for f in ("x-ui.service.debian","x-ui.service")))
+            for f in (exe,tree/"bin/xray-linux-amd64",tmp/"caddy"):
+                f.chmod(0o755)
+            dbdir = tmp/"db"
+            dbdir.mkdir()
+            env = dict(os.environ, XUI_DB_FOLDER=str(dbdir), XUI_LOG_FOLDER=str(tmp/"logs"))
+            subprocess.run([exe,"migrate"],check=True,cwd=tree,env=env)
+            cfg = self.cfg
+            dbpath = dbdir/"x-ui.db"
+            with closing(app.mig.open_snapshot(dbpath,False)) as db, db:
+                app.create(db,cfg)
+                app.configure(db,cfg)
+                self.assertFalse(db.execute("SELECT 1 FROM clients").fetchone())
+                uid, sid = str(uuid.uuid4()), secrets.token_hex(10)
+                key = app.insert(db,"clients",email="example",uuid=uid,sub_id=sid,enable=1,
+                                 expiry_time=0,total_gb=0,limit_hwid=0)
+                app.insert(db,"client_inbounds",client_id=key,inbound_id=1)
+                app.insert(db,"client_traffics",inbound_id=1,email="example",enable=1,
+                           up=1,down=2,total=0,expiry_time=0)
+                db.execute("UPDATE hosts SET security='reality'")
+                app.mig.set_setting(db,"subPath","/sub/")
+                cfg = app.inspect_source(db,"new.example.org")
+                self.assertEqual(cfg["aliases"],["/sub/"])
+                app.configure(db,cfg)
+                self.assertEqual(app.inspect_source(db),cfg)
+                self.assertEqual(tuple(db.execute("SELECT uuid,sub_id FROM clients").fetchone()),(uid,sid))
+                self.assertEqual(tuple(db.execute("SELECT up,down FROM client_traffics").fetchone()),(1,2))
+            conf = tmp/"Caddyfile"
+            conf.write_text(app.caddyfile(cfg))
+            subprocess.run([tmp/"caddy","validate","--config",conf],check=True)
+            server = subprocess.Popen([exe],cwd=tree,env=env)
+            try:
+                for _ in range(60):
+                    self.assertIsNone(server.poll())
+                    try:
+                        with closing(http.client.HTTPConnection(app.LOCAL,app.SUB,timeout=4)) as conn:
+                            conn.request("GET",cfg["sub"]+sid,headers={"Host":cfg["domain"],
+                                         "Accept":"text/plain","User-Agent":"Happ/1.0"})
+                            res = conn.getresponse()
+                            self.assertEqual(res.status,200)
+                            app.check_subscription(cfg,res.headers,res.read(),uid)
+                        break
+                    except ConnectionRefusedError:
+                        time.sleep(.25)
+                else:
+                    self.fail("Subscription not ready")
+            finally:
+                server.terminate()
+                server.wait(timeout=15)
+

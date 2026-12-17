@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 """Read-only SQLite export and restricted single-server VPN migration."""
 import base64
-import fcntl
 import ipaddress
 import json
 import os
@@ -16,6 +15,7 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
+from contextlib import closing
 from urllib.parse import parse_qs, quote, urlsplit
 
 DATABASE = Path("/etc/x-ui/x-ui.db")
@@ -67,7 +67,7 @@ def validate_file(core, path):
     with path.open("rb") as f:
         if f.read(16) != b"SQLite format 3\0":
             raise core.InstallError("Получен не файл SQLite. Проверьте SSH и путь к базе.")
-    with open_snapshot(path) as db:
+    with closing(open_snapshot(path)) as db:
         if [row[0] for row in db.execute("PRAGMA quick_check")] != ["ok"]:
             raise core.InstallError("Снимок SQLite повреждён.")
         if not {"users", "settings", "inbounds"} <= tables(db):
@@ -161,7 +161,7 @@ def normalized_path(value):
 
 def prepare(core, source, prepared, options):
     shutil.copyfile(source, prepared)
-    with open_snapshot(prepared, False) as db:
+    with closing(open_snapshot(prepared, False)) as db, db:
         db.execute("PRAGMA journal_mode=DELETE")
         db.execute("PRAGMA foreign_keys=ON")
         present = tables(db)
@@ -341,6 +341,7 @@ def verify(core, options, expected, full_test):
 
 
 def migrate(core, options, args, full_test=False):
+    import fcntl
     secure_directory(core, core.WORK)
     with (core.WORK / "lock").open("a") as lock:
         try:

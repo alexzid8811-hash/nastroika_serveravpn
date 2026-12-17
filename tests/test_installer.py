@@ -7,6 +7,7 @@ import sqlite3
 import tempfile
 import unittest
 from pathlib import Path
+from contextlib import closing
 from unittest.mock import patch
 from urllib.parse import urlencode
 
@@ -20,7 +21,7 @@ class InstallerTests(unittest.TestCase):
     def test_bootstrap_checksums(self):
         for checksum, name in re.findall(
                 r"^([a-f0-9]{64})  (\S+)$",
-                (ROOT / "install.sh").read_text(), re.MULTILINE):
+                (ROOT / "install.sh").read_text(encoding="utf-8"), re.MULTILINE):
             self.assertEqual(hashlib.sha256((ROOT / name).read_bytes()).hexdigest(), checksum, name)
 
     def test_latest_release_rejects_prerelease(self):
@@ -47,7 +48,7 @@ class InstallerTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             src = Path(directory) / "source.sqlite3"
             dst = Path(directory) / "prepared.sqlite3"
-            with sqlite3.connect(src) as db:
+            with closing(sqlite3.connect(src)) as db, db:
                 db.executescript("""
                     CREATE TABLE settings (id INTEGER PRIMARY KEY, key TEXT UNIQUE, value TEXT);
                     CREATE TABLE users (id INTEGER PRIMARY KEY, username TEXT, password TEXT);
@@ -80,7 +81,7 @@ class InstallerTests(unittest.TestCase):
             self.assertEqual(expected["clients"], {("old-uuid", "old-sub-id")})
             self.assertEqual(expected["paths"][24443], "/existing/")
             self.assertRegex(expected["paths"][14443], r"^/assets/[a-f0-9]{24}/$")
-            with sqlite3.connect(dst) as db:
+            with closing(sqlite3.connect(dst)) as db:
                 self.assertEqual(db.execute("SELECT username,password FROM users").fetchone(),
                                  ("oldadmin", "password-hash"))
                 self.assertEqual(db.execute("SELECT COUNT(*) FROM api_tokens").fetchone()[0], 0)

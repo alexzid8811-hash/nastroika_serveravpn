@@ -44,7 +44,27 @@
     "domain:2gis.com",
     "domain:localhost",
     "domain:local",
-    "domain:home.arpa"
+    "domain:home.arpa",
+    "domain:aviasales.com",
+    "domain:bank131.com",
+    "domain:beget.com",
+    "domain:drweb.com",
+    "domain:kaspersky-labs.com",
+    "domain:kaspersky.com",
+    "domain:koronapay.com",
+    "domain:moex.com",
+    "domain:onetwotrip.com",
+    "domain:ozon.com",
+    "domain:ozonusercontent.com",
+    "domain:paywb.com",
+    "domain:timeweb.com",
+    "domain:tochka.com",
+    "domain:userapi.com",
+    "domain:vkuseraudio.com",
+    "domain:vkuserlive.com",
+    "domain:vkuservideo.com",
+    "domain:wibes.com",
+    "domain:xn--90ab.com"
   ],
   "DirectIp": [
     "geoip:ru",
@@ -118,5 +138,5 @@
   "DomainStrategy": "IPIfNonMatch",
   "FakeDNS": "false",
   "UseChunkFiles": "true",
-  "LastUpdated": "1796315884"
+  "LastUpdated": "1796475703"
 }
