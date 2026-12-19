@@ -87,9 +87,8 @@ def validate(cfg):
         profile(cfg["routing"])  # Older snapshots can contain an inline profile.
 
 
-def destination(cfg):
-    """Apply the managed subscription policy only to the destination."""
-    validate(cfg)
+def check_managed_profile():
+    """Validate the GitHub profile independently of any older source snapshot."""
     uri = core.read_routing()
     data = profile(uri)
     require(core.PROFILE.stat().st_size <= 16384 and len(uri) <= 8192,
@@ -97,6 +96,25 @@ def destination(cfg):
     require(data.get("Name") == "Russia DIRECT - Global VPN"
             and str(data.get("LastUpdated", "")).isdigit() and int(data["LastUpdated"]) > 0,
             "Проверьте Name и LastUpdated профиля Happ.")
+    required = {
+        "DirectSites": {"domain:ru", "domain:xn--p1ai", "geosite:category-ru"},
+        "DirectIp": {"geoip:ru", "geoip:private"},
+        "ProxySites": {"domain:google.ru", "geosite:youtube", "geosite:openai"},
+        "ProxyIp": {"geoip:telegram"},
+    }
+    for key, rules in required.items():
+        missing = rules.difference(data[key])
+        require(not missing, f"Happ {key}, отсутствуют правила: {', '.join(sorted(missing))}")
+    for kind in ("Sites", "Ip"):
+        routed = set(data["Direct"+kind]).union(data["Proxy"+kind])
+        require(routed.isdisjoint(data["Block"+kind]),
+                f"Happ Block{kind} содержит правила DIRECT или PROXY.")
+
+
+def destination(cfg):
+    """Apply the managed subscription policy only to the destination."""
+    validate(cfg)
+    check_managed_profile()
     return dict(cfg, routing=ROUTING_URL)
 
 
@@ -375,7 +393,16 @@ WantedBy=multi-user.target
     return access
 
 
+def check_routing_settings(settings):
+    require(settings.get("subRoutingRules") == ROUTING_URL
+            and settings.get("subUpdates") == str(UPDATE_HOURS)
+            and settings.get("subEnableRouting") == "true"
+            and settings.get("subHappAutoDetect") == "true",
+            "Проверьте источник GitHub, интервал, маршрутизацию и автоопределение Happ.")
+
+
 def verify(cfg, ip):
+    check_managed_profile()
     options = dict(domain=cfg["domain"], ip=ip, panel_port=443)
     core.wait_ready(lambda: core.https(options, 443, cfg["panel"], "Панель"), "Панель")
     if "password" in cfg:
@@ -386,10 +413,7 @@ def verify(cfg, ip):
                 f"Проверьте локальный порт {port}.")
     with closing(mig.open_snapshot(DB)) as db:
         settings = mig.get_settings(db)
-        require(settings.get("subRoutingRules") == ROUTING_URL
-                and settings.get("subUpdates") == str(UPDATE_HOURS)
-                and settings.get("subEnableRouting") == "true",
-                "Проверьте источник GitHub и интервал подписки Happ.")
+        check_routing_settings(settings)
         require(inspect_source(db) == {k:v for k,v in cfg.items() if k != "password"},
                 "Параметры изменились после запуска.")
         clients = db.execute("""SELECT uuid,sub_id FROM clients WHERE enable=1
@@ -404,6 +428,8 @@ def verify(cfg, ip):
         require(len(data["links"]) == 1, "Проверьте число ссылок клиента.")
         check_link(cfg, data["links"][0], uid)
     print(f"Проверено ссылок клиентов без квоты и HWID: {len(clients)}.")
+    print("Профиль и настройки 3X-UI проверены. Обновите HTTPS-подписку в Happ "
+          "и проверьте применение Russia DIRECT - Global VPN на устройстве.")
 
 
 def main():

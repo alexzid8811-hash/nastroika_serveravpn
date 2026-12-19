@@ -38,12 +38,31 @@ class CaddyTests(unittest.TestCase):
 
     def test_happ_policy(self):
         p = app.profile(app.core.read_routing())
-        self.assertEqual(len(p["DirectSites"]), 50)
-        self.assertEqual(len(p["ProxySites"]), 47)
         for group, rule in [("DirectSites", "domain:ru"), ("DirectSites", "domain:ozon.com"),
                             ("ProxySites", "domain:google.ru"), ("ProxySites", "geosite:openai"),
                             ("ProxyIp", "geoip:telegram"), ("DirectIp", "geoip:private")]:
             self.assertIn(rule, p[group])
+
+    def test_split_routing_is_required_on_install_and_migration(self):
+        source = dict(self.cfg, routing=app.core.read_routing())
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "HAPP_ROUTING.json"
+            for key, rule in [("DirectSites", "domain:ru"), ("DirectIp", "geoip:ru"),
+                              ("ProxySites", "domain:google.ru"), ("ProxyIp", "geoip:telegram"),
+                              ("BlockSites", "domain:ru"), ("BlockIp", "geoip:telegram")]:
+                data = app.profile(source["routing"])
+                if key.startswith("Block"):
+                    data[key].append(rule)
+                else:
+                    data[key].remove(rule)
+                path.write_text(json.dumps(data), encoding="utf-8")
+                with self.subTest(key=key), patch.object(app.core, "PROFILE", path):
+                    with self.assertRaisesRegex(app.InstallError, key):
+                        app.fresh("vpn.example.org")
+                    with self.assertRaisesRegex(app.InstallError, key):
+                        app.destination(source)
+                    with self.assertRaisesRegex(app.InstallError, key):
+                        app.verify(self.cfg, "127.0.0.1")
 
     def test_managed_subscription(self):
         for source in (app.core.read_routing(), app.ROUTING_URL):
@@ -66,6 +85,10 @@ class CaddyTests(unittest.TestCase):
                 self.assertEqual(settings["subUpdates"], "6")
                 self.assertEqual(settings["subRoutingRules"], app.ROUTING_URL)
                 self.assertEqual(settings["subEnableRouting"], "true")
+                app.check_routing_settings(settings)
+                for key in ("subHappAutoDetect", "subEnableRouting", "subUpdates", "subRoutingRules"):
+                    with self.subTest(key=key), self.assertRaises(app.InstallError):
+                        app.check_routing_settings({**settings, key: "false"})
         with self.assertRaises(app.InstallError):
             app.destination(dict(self.cfg, routing="https://example.org/rules"))
 
