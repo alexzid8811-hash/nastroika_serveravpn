@@ -206,7 +206,6 @@ class CaddyTests(unittest.TestCase):
             conf = tmp/"Caddyfile"
             conf.write_text(app.caddyfile(cfg))
             subprocess.run([tmp/"caddy","validate","--config",conf],check=True)
-            self.update_checks(tmp, target/"x-ui.db", tree)
             server = subprocess.Popen([exe],cwd=tree,env=env)
             try:
                 for _ in range(60):
@@ -232,6 +231,8 @@ class CaddyTests(unittest.TestCase):
             finally:
                 server.terminate()
                 server.wait(timeout=15)
+            # Update an initialized panel, after 3X-UI has populated its runtime defaults.
+            self.update_checks(tmp, target/"x-ui.db", tree)
             self.route_checks(tmp,tree)
 
     def update_checks(self, tmp, db, tree):
@@ -269,7 +270,11 @@ class CaddyTests(unittest.TestCase):
             previous = b"#!/bin/sh\necho 3.11.0\n"
             (installed/"x-ui").write_bytes(previous)
             before = db.read_bytes()
-            verify.side_effect = [None, app.InstallError("health check"), None]
+            def reject_new_version(*args, **kwargs):
+                if (installed/"x-ui").read_bytes() != previous:
+                    raise app.InstallError("health check")
+
+            verify.side_effect = reject_new_version
             with self.assertRaisesRegex(app.InstallError, "выполнен откат"):
                 app.update(app.LOCAL)
             self.assertEqual((installed/"x-ui").read_bytes(), previous)

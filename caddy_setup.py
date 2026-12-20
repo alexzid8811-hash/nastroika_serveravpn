@@ -482,9 +482,10 @@ def check_preserved(before, after, *, running=False):
             columns = sorted(mig.columns(old, table) - volatile)
             fields = ", ".join('"' + col.replace('"', '""') + '"' for col in columns)
             query = f"SELECT {fields} FROM {table} ORDER BY {fields}"
-            require(set(columns) <= mig.columns(new, table) and
-                    list(old.execute(query)) == list(new.execute(query)),
-                    f"Изменились данные {table}.")
+            require(set(columns) <= mig.columns(new, table), f"Изменились поля {table}.")
+            for first, second in zip(old.execute(query), new.execute(query), strict=True):
+                changed = [key for key in columns if first[key] != second[key]]
+                require(not changed, f"Изменились поля {table}: {', '.join(changed)}.")
 
 
 def service(action):
