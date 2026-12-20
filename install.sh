@@ -57,7 +57,7 @@ done
 if ! sha256sum --check --quiet <<'CHECKSUMS'
 04070068e1866b14809240dfc06907172e9f6e843ec3a3f66788e7aa81088ecd  install.py
 eb6528f0377d0ce52fe4677755ba4cd7bb11b401688d497b50aec03d6cc42278  migration.py
-04400f771558589af70fb9288937137acde973ef07436daccc32fc1f20ff24dc  caddy_setup.py
+799cd96240d41a861fe487bb8429118b13ade02138747db45c5d8eebb56d630b  caddy_setup.py
 CHECKSUMS
 then
     echo 'Контрольные суммы файлов не совпали. Загрузите свежую версию install.sh с GitHub.' >&2

@@ -9,6 +9,7 @@ import os
 import re
 import secrets
 import shutil
+import signal
 import socket
 import sqlite3
 import ssl
@@ -35,6 +36,8 @@ PANEL, SUB, VPN = 2053, 2096, 19443
 ROUTING_URL = ("https://raw.githubusercontent.com/alexzid8811-hash/"
                "nastroika_serveravpn/main/HAPP_ROUTING.json")
 UPDATE_HOURS = 6
+XRAY_VERSION = "26.11.9"
+CADDY_STATE = Path("/var/lib/caddy")
 ASSETS = {
     "ui": ("MHSanaei/3x-ui/releases/download/v3.12.0/x-ui-linux-amd64.tar.gz",
            "1ec662ba9339c97e827e8f6ddf6f3487421203dc95151bb587f68399416bafd2"),
@@ -306,19 +309,24 @@ def preflight():
     require(not command("ss", "-H", "-lun", "sport = :443").stdout.strip(), "UDP 443 занят.")
 
 
-def install_services(cfg, src, tmp):
-    env = dict(os.environ, DEBIAN_FRONTEND="noninteractive")
-    command("apt-get", "update", env=env, log=True)
-    command("apt-get", "install", "-y", "python3-bcrypt", "openssl", "tzdata",
-            "ca-certificates", "iproute2", "curl", "openssh-client", env=env, log=True)
+def fetch_binaries(tmp):
     fetch("ui", tmp)
     fetch("caddy", tmp)
     tree = tmp/"x-ui"
     binary = tree/"bin/xray-linux-amd64"
     for exe in (tree/"x-ui", binary, tmp/"caddy"):
         exe.chmod(0o755)
-    require(command(binary, "version").stdout.startswith("Xray 26.11.9 "),
+    require(command(binary, "version").stdout.startswith(f"Xray {XRAY_VERSION} "),
             "Неожиданная версия Xray.")
+    return tree
+
+
+def install_services(cfg, src, tmp):
+    env = dict(os.environ, DEBIAN_FRONTEND="noninteractive")
+    command("apt-get", "update", env=env, log=True)
+    command("apt-get", "install", "-y", "python3-bcrypt", "openssl", "tzdata",
+            "ca-certificates", "iproute2", "curl", "openssh-client", env=env, log=True)
+    tree = fetch_binaries(tmp)
     unit = tree/"x-ui.service.debian"
     if not unit.exists():
         unit = tree/"x-ui.service"
@@ -401,8 +409,9 @@ def check_routing_settings(settings):
             "Проверьте источник GitHub, интервал, маршрутизацию и автоопределение Happ.")
 
 
-def verify(cfg, ip):
-    check_managed_profile()
+def verify(cfg, ip, *, preserve_policy=False):
+    if cfg["routing"] == ROUTING_URL:
+        check_managed_profile()
     options = dict(domain=cfg["domain"], ip=ip, panel_port=443)
     core.wait_ready(lambda: core.https(options, 443, cfg["panel"], "Панель"), "Панель")
     if "password" in cfg:
@@ -413,7 +422,10 @@ def verify(cfg, ip):
                 f"Проверьте локальный порт {port}.")
     with closing(mig.open_snapshot(DB)) as db:
         settings = mig.get_settings(db)
-        check_routing_settings(settings)
+        if preserve_policy:
+            require(settings.get("subEnableRouting") == "true", "Маршрутизация Happ выключена.")
+        else:
+            check_routing_settings(settings)
         require(inspect_source(db) == {k:v for k,v in cfg.items() if k != "password"},
                 "Параметры изменились после запуска.")
         clients = db.execute("""SELECT uuid,sub_id FROM clients WHERE enable=1
@@ -432,9 +444,182 @@ def verify(cfg, ip):
           "и проверьте применение Russia DIRECT - Global VPN на устройстве.")
 
 
+def versions(tree, caddy):
+    result = {}
+    for name, binary, flag in (("3X-UI", tree/"x-ui", "-v"),
+                               ("Xray", tree/"bin/xray-linux-amd64", "version"),
+                               ("Caddy", caddy, "version")):
+        require(binary.is_file() and not binary.is_symlink(), f"Проверьте {binary}.")
+        output = command(binary, flag, timeout=15).stdout.strip()
+        match = re.match(r"^(?:Xray )?v?(\d+\.\d+\.\d+)(?:\s|$)", output)
+        require(match, f"Не удалось определить стабильную версию {name}.")
+        result[name] = tuple(map(int, match[1].split(".")))
+    return result
+
+
+def update_targets():
+    def tag(kind):
+        return ASSETS[kind][0].split("/download/v")[1].split("/")[0]
+    return {name: tuple(map(int, version.split("."))) for name, version in (
+        ("3X-UI", tag("ui")), ("Xray", XRAY_VERSION), ("Caddy", tag("caddy")))}
+
+
+def check_preserved(before, after, *, running=False):
+    """Compare old settings and identities while allowing new schema defaults."""
+    with closing(mig.open_snapshot(before)) as old, closing(mig.open_snapshot(after)) as new:
+        require(new.execute("PRAGMA quick_check").fetchone()[0] == "ok" and
+                not new.execute("PRAGMA foreign_key_check").fetchone(), "Ошибка SQLite.")
+        require(mig.get_settings(old).items() <= mig.get_settings(new).items(),
+                "Изменились настройки панели или подписок.")
+        for table in ("users", "clients", "client_inbounds", "client_traffics",
+                      "inbounds", "hosts", "api_tokens"):
+            # Traffic counters and activity timestamps may change during the health check.
+            volatile = {
+                "created_at", "updated_at", "last_seen", "last_online", "last_sub_fetch",
+                "last_used_at"}
+            if running:
+                volatile.update(("up", "down", "all_time"))
+            columns = sorted(mig.columns(old, table) - volatile)
+            fields = ", ".join('"' + col.replace('"', '""') + '"' for col in columns)
+            query = f"SELECT {fields} FROM {table} ORDER BY {fields}"
+            require(set(columns) <= mig.columns(new, table) and
+                    list(old.execute(query)) == list(new.execute(query)),
+                    f"Изменились данные {table}.")
+
+
+def service(action):
+    if action == "active":
+        for name in ("x-ui", "caddy"):
+            command("systemctl", "is-active", "--quiet", name, timeout=15)
+    else:
+        command("systemctl", action, "x-ui", "caddy", timeout=210, log=True)
+
+
+def replace_file(source, target):
+    # Stage beside the target so rename stays atomic across separate mounts.
+    with tempfile.TemporaryDirectory(dir=target.parent) as temp:
+        staged = Path(temp)/target.name
+        command("cp", "-a", "--", source, staged)
+        staged.replace(target)
+
+
+def binaries(folder):
+    return ((folder/"x-ui/x-ui", UI/"x-ui"),
+            (folder/"x-ui/bin/xray-linux-amd64", UI/"bin/xray-linux-amd64"),
+            (folder/"caddy", CADDY))
+
+
+def backup_update(backup):
+    # Both services have stopped. Keep the original DB, WAL and auxiliary files together.
+    for src, name in ((UI, "x-ui"), (CADDY, "caddy"), (DB.parent, "db"),
+                      (CONF.parent, "etc-caddy"), (CADDY_STATE, "caddy-state"),
+                      (UNITS/"x-ui.service", "x-ui.service"),
+                      (UNITS/"caddy.service", "caddy.service")):
+        command("cp", "-a", "--", src, backup/name)
+    with closing(mig.open_snapshot(backup/"db"/DB.name)) as saved:
+        require(saved.execute("PRAGMA quick_check").fetchone()[0] == "ok",
+                "Ошибка проверки резервной копии SQLite.")
+    write_private(backup/"complete", "ok\n")
+
+
+def replace_database(source):
+    for suffix in ("-shm", "-wal", "-journal"):
+        DB.with_name(DB.name+suffix).unlink(missing_ok=True)
+    replace_file(source, DB)
+    wal = source.with_name(source.name+"-wal")
+    if wal.exists() and wal.stat().st_size:
+        replace_file(wal, DB.with_name(wal.name))
+
+
+def recover_update(pending, ip):
+    backup = core.WORK/pending.read_text().strip()
+    require(backup.parent == core.WORK and backup.name.startswith("backup-")
+            and not backup.is_symlink(), "Неверный путь резервной копии.")
+    if (backup/"complete").exists():
+        service("stop")
+        for src, dst in binaries(backup):
+            replace_file(src, dst)
+        replace_database(backup/"db"/DB.name)
+        config = backup/"x-ui/bin/config.json"
+        if config.is_file():
+            replace_file(config, UI/"bin/config.json")
+    service("start")
+    with closing(mig.open_snapshot(DB)) as db:
+        cfg = inspect_source(db)
+    verify(cfg, ip, preserve_policy=True)
+    service("active")
+    pending.unlink()
+    print(f"Предыдущее состояние восстановлено. Копия: {backup}")
+
+
+def update(ip):
+    pending = core.WORK/"pending-update"
+    if pending.exists():
+        recover_update(pending, ip)
+        return
+    for path in (UI, UI/"bin", DB.parent, DB, CONF.parent, CONF, CADDY_STATE):
+        require(path.exists() and not path.is_symlink(), f"Проверьте {path}.")
+    service("active")
+    with closing(mig.open_snapshot(DB)) as db:
+        cfg = inspect_source(db)
+    verify(cfg, ip, preserve_policy=True)
+    current = versions(UI, CADDY)
+    target = update_targets()
+    for name, version in current.items():
+        require(version <= target[name], f"Установлен более новый {name}. Понижение отменено.")
+        print(name, ".".join(map(str, version)), "→", ".".join(map(str, target[name])))
+    if current == target:
+        print("Уже установлены версии из манифеста.")
+        return
+    with tempfile.TemporaryDirectory(dir=core.WORK) as directory:
+        tmp = Path(directory)
+        tree = fetch_binaries(tmp)
+        require(versions(tree, tmp/"caddy") == target, "Версии архива не совпали с манифестом.")
+        command(tmp/"caddy", "validate", "--config", CONF, timeout=30)
+        backup = Path(tempfile.mkdtemp(prefix=time.strftime("backup-%Y%m%d-%H%M%S-"), dir=core.WORK))
+        print(f"Каталог резервной копии: {backup}", flush=True)
+        write_private(pending, backup.name)
+        try:
+            service("stop")
+            backup_update(backup)
+            saved = backup/"db"/DB.name
+            stage = tmp/"db"
+            shutil.copytree(backup/"db", stage)
+            command(tree/"x-ui", "migrate", cwd=tree, log=True, timeout=120,
+                    env={"PATH": os.defpath, "XUI_DB_FOLDER": str(stage),
+                         "XUI_LOG_FOLDER": str(tmp/"logs")})
+            candidate = stage/DB.name
+            check_preserved(saved, candidate)
+            with closing(mig.open_snapshot(candidate, False)) as db:
+                require(db.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0] == 0,
+                        "Не удалось завершить WAL.")
+            for src, dst in binaries(tmp):
+                replace_file(src, dst)
+            replace_database(candidate)
+            service("start")
+            verify(cfg, ip, preserve_policy=True)
+            service("active")
+            check_preserved(saved, DB, running=True)
+            require(versions(UI, CADDY) == target, "Версии после обновления не совпали.")
+            pending.unlink()
+        except BaseException as error:
+            try:
+                recover_update(pending, ip)
+            except BaseException as rollback_error:
+                raise InstallError(f"Откат не подтверждён. Копия: {backup}. "
+                                   "Повторите --mode update для восстановления.") from rollback_error
+            detail = str(error) if isinstance(error, InstallError) else type(error).__name__
+            raise InstallError(f"Обновление отменено, выполнен откат. {detail}") from error
+        print(f"Обновление проверено. Копия: {backup}")
+
+
+def interrupt_update(signum, frame):
+    raise InterruptedError(f"Сигнал {signum}")
+
+
 def main():
-    parser = argparse.ArgumentParser(description="3X-UI + Caddy + Happ. Запуск на новом VPS.")
-    parser.add_argument("--mode", choices=["install", "migrate", "verify"])
+    parser = argparse.ArgumentParser(description="3X-UI + Caddy + Happ")
+    parser.add_argument("--mode", choices=["install", "migrate", "verify", "update"])
     parser.add_argument("--domain", type=core.dns_name)
     parser.add_argument("--ip")
     parser.add_argument("--source")
@@ -452,8 +637,8 @@ def main():
     os.umask(0o077)
     mode = args.mode or ("migrate" if args.source else None)
     if not mode:
-        mode = {"1":"install", "2":"migrate", "3":"verify"}.get(
-            input("1 — новая установка, 2 — перенос по SSH, 3 — проверка, 0 — выход: ").strip())
+        mode = {"1":"install", "2":"migrate", "3":"verify", "4":"update"}.get(
+            input("1 — установка, 2 — перенос, 3 — проверка, 4 — обновление, 0 — выход: ").strip())
         if not mode:
             return
     require(mode == "migrate" or not args.source, "--source допустим только для миграции.")
@@ -470,6 +655,12 @@ def main():
     mig.secure_directory(core, core.WORK)
     with (core.WORK/"caddy.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if mode == "update":
+            require(not args.domain, "Обновление сохраняет текущий домен.")
+            signal.signal(signal.SIGHUP, interrupt_update)
+            signal.signal(signal.SIGTERM, interrupt_update)
+            update(ip)
+            return
         preflight()
         with tempfile.TemporaryDirectory(dir=core.WORK) as directory:
             tmp = Path(directory)
