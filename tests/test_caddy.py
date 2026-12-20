@@ -275,7 +275,7 @@ class CaddyTests(unittest.TestCase):
                     raise app.InstallError("health check")
 
             verify.side_effect = reject_new_version
-            with self.assertRaisesRegex(app.InstallError, "выполнен откат"):
+            with self.assertRaisesRegex(app.InstallError, "выполнен откат.*health check"):
                 app.update(app.LOCAL)
             self.assertEqual((installed/"x-ui").read_bytes(), previous)
             self.assertEqual(db.read_bytes(), before)
