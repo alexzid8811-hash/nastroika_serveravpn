@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import secrets
+import shutil
 import socket
 from unittest.mock import patch
 import sqlite3
@@ -111,6 +112,26 @@ class CaddyTests(unittest.TestCase):
             with self.assertRaises(app.InstallError):
                 app.check_link(self.cfg, url+urlencode(dict(data, **{key:wrong})), "test")
 
+    def test_update_detects_changed_policy_and_client_ids(self):
+        with tempfile.TemporaryDirectory() as name:
+            original = Path(name)/"before.db"
+            candidate = Path(name)/"after.db"
+            with closing(sqlite3.connect(original)) as db, db:
+                db.execute("CREATE TABLE settings(key, value)")
+                db.execute("INSERT INTO settings VALUES ('subRoutingRules', ?)", (app.ROUTING_URL,))
+                for table in ("users", "clients", "client_inbounds", "client_traffics",
+                              "inbounds", "hosts", "api_tokens"):
+                    db.execute(f"CREATE TABLE {table}(id INTEGER PRIMARY KEY, value TEXT)")
+                    db.execute(f"INSERT INTO {table} VALUES (1, 'original')")
+            for table in ("settings", "clients", "users", "inbounds", "hosts", "client_traffics"):
+                with self.subTest(table=table):
+                    shutil.copyfile(original, candidate)
+                    app.check_preserved(original, candidate)
+                    with closing(sqlite3.connect(candidate)) as db, db:
+                        db.execute(f"UPDATE {table} SET value='changed'")
+                    with self.assertRaises(app.InstallError):
+                        app.check_preserved(original, candidate)
+
     @unittest.skipUnless(os.getenv("RUNNER_OS") == "Linux" or os.getenv("VPN_INTEGRATION"),
                          "requires disposable Linux runner")
     def test_real_panel_and_migration(self):
@@ -185,6 +206,7 @@ class CaddyTests(unittest.TestCase):
             conf = tmp/"Caddyfile"
             conf.write_text(app.caddyfile(cfg))
             subprocess.run([tmp/"caddy","validate","--config",conf],check=True)
+            self.update_checks(tmp, target/"x-ui.db", tree)
             server = subprocess.Popen([exe],cwd=tree,env=env)
             try:
                 for _ in range(60):
@@ -211,6 +233,62 @@ class CaddyTests(unittest.TestCase):
                 server.terminate()
                 server.wait(timeout=15)
             self.route_checks(tmp,tree)
+
+    def update_checks(self, tmp, db, tree):
+        """Real binaries and SQLite. Replace systemd and external HTTPS on the runner."""
+        root = tmp/"sandbox"
+        root.mkdir()
+        work = root/"work"
+        work.mkdir()
+        units = root/"units"
+        units.mkdir()
+        for unit in ("caddy.service", "x-ui.service"):
+            (units/unit).write_text("original")
+        conf = root/"etc"/"Caddyfile"
+        conf.parent.mkdir()
+        shutil.copyfile(tmp/"Caddyfile", conf)
+        state = root/"certificates"
+        state.mkdir()
+        (state/"test.key").write_text("test-only")
+        installed = root/"x-ui"
+        shutil.copytree(tree, installed)
+        caddy = root/"caddy"
+        shutil.copy2(tmp/"caddy", caddy)
+        expected = app.update_targets()
+        self.assertEqual(app.versions(installed, caddy), expected)
+
+        def stage(directory):
+            shutil.copy2(tmp/"caddy", directory/"caddy")
+            return shutil.copytree(tree, directory/"x-ui")
+
+        with patch.multiple(app, DB=db, UI=installed, CADDY=caddy, CONF=conf,
+                            UNITS=units, CADDY_STATE=state, fetch_binaries=stage), \
+                patch.multiple(app.core, WORK=work, LOG=work/"log"), \
+                patch.object(app, "service") as service, patch.object(app, "verify") as verify:
+            # Simulate the version of the previous release, then migrate with the real executable.
+            previous = b"#!/bin/sh\necho 3.11.0\n"
+            (installed/"x-ui").write_bytes(previous)
+            before = db.read_bytes()
+            def reject_new_version(*args, **kwargs):
+                if (installed/"x-ui").read_bytes() != previous:
+                    raise app.InstallError("health check")
+
+            verify.side_effect = reject_new_version
+            with self.assertRaisesRegex(app.InstallError, "выполнен откат.*health check"):
+                app.update(app.LOCAL)
+            self.assertEqual((installed/"x-ui").read_bytes(), previous)
+            self.assertEqual(db.read_bytes(), before)
+            self.assertFalse((work/"pending-update").exists())
+            self.assertEqual(verify.call_count, 3)
+            verify.side_effect = None
+            app.update(app.LOCAL)
+            self.assertEqual(app.versions(installed, caddy), expected)
+            self.assertEqual(len(list(work.glob("backup-*/complete"))), 2)
+            self.assertEqual((state/"test.key").read_text(), "test-only")
+            self.assertEqual(conf.read_bytes(), (tmp/"Caddyfile").read_bytes())
+            service.reset_mock()
+            app.update(app.LOCAL)
+            service.assert_called_once_with("active")
 
     def https_checks(self, tmp, tree, cfg, uid, sid, password):
         domain = cfg["domain"]
