@@ -589,9 +589,13 @@ def update(ip):
             saved = backup/"db"/DB.name
             stage = tmp/"db"
             shutil.copytree(backup/"db", stage)
-            command(tree/"x-ui", "migrate", cwd=tree, log=True, timeout=120,
-                    env={"PATH": os.defpath, "XUI_DB_FOLDER": str(stage),
-                         "XUI_LOG_FOLDER": str(tmp/"logs")})
+            # InitDB applies schema changes. The legacy "migrate" command also rebuilds
+            # normalized client links from inbound JSON, which may have no clients.
+            probe = command(tree/"x-ui", "setting", "-show", cwd=tree, timeout=120,
+                            env={"PATH": os.defpath, "XUI_DB_FOLDER": str(stage),
+                                 "XUI_LOG_FOLDER": str(tmp/"logs"), "XUI_DB_TYPE": "sqlite"})
+            require(f"webBasePath: {cfg['panel']}" in probe.stdout,
+                    "Новая панель не смогла прочитать настройки копии базы.")
             candidate = stage/DB.name
             check_preserved(saved, candidate)
             with closing(mig.open_snapshot(candidate, False)) as db:

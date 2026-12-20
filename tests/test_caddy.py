@@ -177,10 +177,7 @@ class CaddyTests(unittest.TestCase):
                 uid, sid = str(uuid.uuid4()), secrets.token_hex(10)
                 key = app.insert(db,"clients",email="example",uuid=uid,sub_id=sid,enable=1,
                                  expiry_time=0,total_gb=0,limit_hwid=0)
-                app.insert(db,"client_inbounds",client_id=key,inbound_id=1,flow_override="")
-                db.execute("UPDATE inbounds SET settings=?", (json.dumps({
-                    "clients": [{"email": "example", "id": uid, "enable": True, "subId": sid}],
-                    "decryption": "none"}),))
+                app.insert(db,"client_inbounds",client_id=key,inbound_id=1)
                 app.insert(db,"client_traffics",inbound_id=1,email="example",enable=1,
                            up=1,down=2,total=0,expiry_time=0)
                 db.execute("UPDATE hosts SET security='reality'")
@@ -209,6 +206,7 @@ class CaddyTests(unittest.TestCase):
             conf = tmp/"Caddyfile"
             conf.write_text(app.caddyfile(cfg))
             subprocess.run([tmp/"caddy","validate","--config",conf],check=True)
+            self.update_checks(tmp, target/"x-ui.db", tree)
             server = subprocess.Popen([exe],cwd=tree,env=env)
             try:
                 for _ in range(60):
@@ -234,8 +232,6 @@ class CaddyTests(unittest.TestCase):
             finally:
                 server.terminate()
                 server.wait(timeout=15)
-            # Update an initialized panel, after 3X-UI has populated its runtime defaults.
-            self.update_checks(tmp, target/"x-ui.db", tree)
             self.route_checks(tmp,tree)
 
     def update_checks(self, tmp, db, tree):
