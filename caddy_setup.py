@@ -19,6 +19,7 @@ import tarfile
 import tempfile
 import time
 from contextlib import closing
+from itertools import zip_longest
 from pathlib import Path
 from urllib.parse import parse_qs, quote, urlsplit
 
@@ -483,7 +484,9 @@ def check_preserved(before, after, *, running=False):
             fields = ", ".join('"' + col.replace('"', '""') + '"' for col in columns)
             query = f"SELECT {fields} FROM {table} ORDER BY {fields}"
             require(set(columns) <= mig.columns(new, table), f"Изменились поля {table}.")
-            for first, second in zip(old.execute(query), new.execute(query), strict=True):
+            for first, second in zip_longest(old.execute(query), new.execute(query)):
+                require(first is not None and second is not None,
+                        f"Изменилось количество записей {table}.")
                 changed = [key for key in columns if first[key] != second[key]]
                 require(not changed, f"Изменились поля {table}: {', '.join(changed)}.")
 
